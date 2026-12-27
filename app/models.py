@@ -60,6 +60,11 @@ class NDR(Base):
         server_default=func.now(),
         onupdate=func.now()
     )
+        # One NDR can have multiple conversations
+    conversations = relationship(
+        "Conversation",
+        back_populates="ndr"
+    )
 
 class Conversation(Base):
 
@@ -98,6 +103,11 @@ class Conversation(Base):
         nullable=False
     )
 
+    context = Column(JSON, nullable=False, default=dict)
+    outcome = Column(String(50), nullable=False, default="open")
+    opted_out = Column(Boolean, nullable=False, default=False)
+    detected_intent = Column(String(50))
+
     started_at = Column(
         DateTime,
         server_default=func.now()
@@ -125,6 +135,24 @@ conversations = relationship(
     "Conversation",
     back_populates="ndr"
 )
+class ActionAudit(Base):
+
+    __tablename__ = "action_audit"
+
+    action_id = Column(Integer, primary_key=True, autoincrement=True)
+    conversation_id = Column(
+        String(36),
+        ForeignKey("conversations.conversation_id"),
+        nullable=False,
+        index=True
+    )
+    awb = Column(String(50), nullable=False)
+    action = Column(String(50), nullable=False)
+    idempotency_key = Column(String(100), nullable=False, index=True)
+    payload = Column(JSON)
+    result_status = Column(String(30), nullable=False)
+    created_at = Column(DateTime, server_default=func.now())
+
 class Message(Base):
 
     __tablename__ = "messages"

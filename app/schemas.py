@@ -19,3 +19,4 @@ class EvalConversationStart(BaseModel):
 
 class EvalMessageCreate(BaseModel):
     text: str = Field(min_length=1, max_length=2000)
+    tms_api_key: str | None = None
