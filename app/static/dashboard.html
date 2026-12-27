@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#142c3a">
+  <meta name="description" content="Dellivery NDR Rescue operations dashboard">
+  <title>Dellivery — Delivery Intelligence</title>
+  <link rel="stylesheet" href="/static/dashboard.css">
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar" id="sidebar">
+      <a class="brand" href="#overview" aria-label="Dellivery home">
+        <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 40 40"><path d="M7 11.5 20 5l13 6.5v17L20 35 7 28.5z"/><path d="m7.5 12 12.5 6.4L32.5 12M20 19v15"/><path d="m13 8.5 13 6.7"/></svg></span>
+        <span class="brand-name">dellivery<span>RESCUE OPERATIONS</span></span>
+      </a>
+      <div class="workspace-label">WORKSPACE</div>
+      <nav class="nav-list" aria-label="Main navigation">
+        <a class="nav-link active" href="#overview" data-nav="overview"><span class="nav-icon">◫</span>Overview</a>
+        <a class="nav-link" href="#shipments" data-nav="shipments"><span class="nav-icon">▤</span>NDR shipments<span class="nav-count" id="navNdrCount">—</span></a>
+        <a class="nav-link" href="#conversations" data-nav="conversations"><span class="nav-icon">◌</span>Conversations<span class="nav-count" id="navConversationCount">—</span></a>
+      </nav>
+      <div class="sidebar-note">
+        <div class="note-route"><span></span><i></i><span></span><i></i><span></span></div>
+        <p>Every failed delivery<br>deserves another chance.</p>
+        <small>DELIVERY INTELLIGENCE</small>
+      </div>
+      <div class="sidebar-foot"><span class="health-dot"></span><span>Live operations</span><button id="refreshButton" class="icon-button" title="Refresh dashboard" aria-label="Refresh dashboard">↻</button></div>
+    </aside>
+
+    <main class="main-content">
+      <header class="topbar">
+        <button id="menuButton" class="icon-button menu-button" aria-label="Toggle navigation">☰</button>
+        <div class="breadcrumb">Operations <span>/</span> <strong id="sectionName">Overview</strong></div>
+        <div class="topbar-right"><span class="live-pill"><i></i> LIVE DATA</span><span class="date-label" id="todayLabel"></span><span class="avatar">OT</span></div>
+      </header>
+
+      <div id="errorBanner" class="error-banner" role="alert" hidden></div>
+      <section class="page-section" id="overview">
+        <div class="hero">
+          <div class="hero-copy">
+            <div class="eyebrow"><span class="eyebrow-line"></span> YOUR DELIVERY CONTROL ROOM</div>
+            <h1><span id="greeting">Good day</span>, Operations Team.</h1>
+            <p class="hero-lead">Let’s get those deliveries back on track.</p>
+            <p class="hero-sub">Monitor failed delivery attempts, recover shipments and keep customers informed.</p>
+            <a href="#shipments" class="button button-dark">Explore NDR shipments <span>↗</span></a>
+          </div>
+          <div class="hero-art"><img src="/static/delivery-courier.svg" alt="Illustration of a Dellivery courier with a parcel and delivery route"></div>
+          <div class="hero-tag"><span class="tag-pin">↗</span><span><b>Second chances</b><small>start right here</small></span></div>
+        </div>
+
+        <div class="section-heading">
+          <div><div class="eyebrow">AT A GLANCE</div><h2>Recovery overview</h2></div>
+          <span class="subtle-label"><i></i> Metrics from your operations</span>
+        </div>
+        <div class="kpi-grid" id="kpiGrid" aria-live="polite">
+          <div class="skeleton-card"></div><div class="skeleton-card"></div><div class="skeleton-card"></div><div class="skeleton-card"></div>
+        </div>
+        <div class="estimate-note"><span class="info-icon">i</span><span id="estimateNote">Estimated RTO cost avoided is an estimate, not an actual cost report.</span><span class="estimate-label">ESTIMATE</span></div>
+
+        <div class="section-heading journey-heading">
+          <div><div class="eyebrow">SHIPMENT VISIBILITY</div><h2>Delivery journey</h2></div>
+          <span class="subtle-label">Where recovery happens</span>
+        </div>
+        <div class="journey-card" id="journey"></div>
+
+        <div class="analytics-grid">
+          <article class="panel chart-panel">
+            <div class="panel-heading"><div><div class="eyebrow">WHY DELIVERIES FAIL</div><h3>NDR reasons</h3></div><span class="chart-caption">From current NDR shipments</span></div>
+            <div id="reasonChart" class="chart-area"></div>
+          </article>
+          <article class="panel chart-panel">
+            <div class="panel-heading"><div><div class="eyebrow">PAYMENT MIX</div><h3>COD vs prepaid</h3></div></div>
+            <div id="paymentChart" class="payment-chart"></div>
+          </article>
+          <article class="panel outcomes-panel">
+            <div class="panel-heading"><div><div class="eyebrow">RECOVERY OUTCOMES</div><h3>Every action counts</h3></div><a href="#shipments" class="text-link">View shipments <span>↗</span></a></div>
+            <div id="outcomeChart" class="outcome-chart"></div>
+          </article>
+        </div>
+
+        <section class="section-block" id="shipments">
+          <div class="section-heading">
+            <div><div class="eyebrow">NEEDS A SECOND ATTEMPT</div><h2>NDR shipments <span class="heading-count" id="shipmentCount">—</span></h2><p class="section-description">A clear view of every delivery that needs attention.</p></div>
+            <div class="filter-toolbar">
+              <label class="search-box"><svg class="search-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.8" cy="10.8" r="6.8"></circle><path d="m16 16 5 5"></path></svg><input id="searchAwb" type="search" aria-label="Search AWB Number" placeholder="Search AWB Number..." autocomplete="off"><kbd>↵</kbd></label>
+              <select id="brandFilter" aria-label="Filter by brand"><option value="">All brands</option></select>
+              <select id="reasonFilter" aria-label="Filter by NDR reason"><option value="">All reasons</option></select>
+              <select id="paymentFilter" aria-label="Filter by payment mode"><option value="">All payment modes</option></select>
+              <select id="statusFilter" aria-label="Filter by recovery status"><option value="">All statuses</option></select>
+            </div>
+          </div>
+          <div class="panel table-panel">
+            <div class="table-wrap"><table>
+              <thead><tr><th>AWB NUMBER</th><th>BRAND / MERCHANT</th><th>COURIER PARTNER</th><th>NDR REASON</th><th>ATTEMPT</th><th>PAYMENT</th><th>COD AMOUNT</th><th>PINCODE</th><th>LAST ATTEMPTED</th><th>RECOVERY STATUS</th><th></th></tr></thead>
+              <tbody id="shipmentRows"><tr><td colspan="11"><div class="table-loading"><span class="spinner"></span> Loading shipment data…</div></td></tr></tbody>
+            </table></div>
+            <div class="table-footer"><span id="tableSummary">Loading shipments…</span><div class="pagination"><button id="prevPage" aria-label="Previous page">‹</button><span id="pageLabel">1 / 1</span><button id="nextPage" aria-label="Next page">›</button></div></div>
+          </div>
+        </section>
+
+        <section class="section-block conversation-section" id="conversations">
+          <div class="section-heading">
+            <div><div class="eyebrow">CUSTOMER CARE, CONNECTED</div><h2>Conversation center <span class="heading-count" id="conversationCount">—</span></h2><p class="section-description">Step into the conversation when a customer needs a person.</p></div>
+          </div>
+          <div class="panel conversation-workspace">
+            <aside class="conversation-list-panel">
+              <div class="conversation-list-header"><div><strong>Inbox</strong><span id="inboxSummary">Loading…</span></div><span class="inbox-live"><i></i> Live</span></div>
+              <div id="conversationList" class="conversation-list"><div class="empty-inline">Loading conversations…</div></div>
+            </aside>
+            <div id="conversationDetail" class="conversation-detail">
+              <div class="empty-state compact-empty"><img src="/static/empty-parcel.svg" alt=""><h3>Select a conversation</h3><p>Choose a customer conversation to see its messages and shipment details.</p></div>
+            </div>
+          </div>
+        </section>
+
+        <footer class="footer"><span>© Dellivery Rescue Operations</span><span>Built for the moments that matter in last-mile delivery.</span></footer>
+      </section>
+    </main>
+  </div>
+  <dialog id="shipmentDialog" class="shipment-dialog"><form method="dialog"><button class="dialog-close" aria-label="Close details">×</button></form><div id="shipmentDetail"></div></dialog>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <script src="/static/dashboard.js" defer></script>
+</body>
+</html>

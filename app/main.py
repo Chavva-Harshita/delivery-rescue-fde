@@ -1,7 +1,9 @@
 
 from fastapi import FastAPI, HTTPException # type: ignore
-from fastapi.responses import HTMLResponse
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from datetime import datetime, timezone
+from pathlib import Path
 from app.integrations.tms_client import TMSClient
 from app.database import Base, engine, ensure_backward_compatible_schema
 from app.models import NDR, Conversation, Message, ActionAudit
@@ -26,6 +28,8 @@ app = FastAPI(
     description="AI-powered NDR rescue platform",
     version="1.0.0"
 )
+STATIC_DIR = Path(__file__).parent / "static"
+app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 ensure_backward_compatible_schema()
 Base.metadata.create_all(bind=engine)
 
@@ -310,7 +314,10 @@ def list_ndr_events(
                 "awb": event.awb,
                 "brand": event.brand,
                 "reason_code": event.reason_code,
+                "courier_partner": None,
+                "courier_remark": event.courier_remark,
                 "payment_mode": event.payment_mode,
+                "cod_amount": event.cod_amount,
                 "attempt_no": event.attempt_no,
                 "attempted_at": event.attempted_at,
                 "customer_name": event.customer_name,
@@ -331,31 +338,29 @@ def list_conversations():
     db = SessionLocal()
     try:
         conversations = db.query(Conversation).order_by(Conversation.started_at.desc()).limit(300).all()
+        items = []
+        for conversation in conversations:
+            ndr = db.get(NDR, conversation.ndr_id)
+            items.append({
+                "conversation_id": conversation.conversation_id,
+                "ndr_id": conversation.ndr_id,
+                "status": conversation.status,
+                "language": conversation.language,
+                "human_takeover": conversation.human_takeover,
+                "detected_intent": conversation.detected_intent,
+                "outcome": conversation.outcome,
+                "awb": ndr.awb if ndr else None,
+                "customer_name": ndr.customer_name if ndr else None,
+                "brand": ndr.brand if ndr else None,
+                "payment_mode": ndr.payment_mode if ndr else None,
+            })
         return {
-            "conversations": [
-                {
-                    "conversation_id": conversation.conversation_id,
-                    "ndr_id": conversation.ndr_id,
-                    "status": conversation.status,
-                    "language": conversation.language,
-                    "human_takeover": conversation.human_takeover,
-                    "detected_intent": conversation.detected_intent,
-                    "outcome": conversation.outcome,
-                }
-                for conversation in conversations
-            ]
+            "conversations": items
         }
     finally:
         db.close()
 
 
-@app.get("/dashboard", response_class=HTMLResponse)
+@app.get("/dashboard")
 def dashboard():
-    return """<!doctype html>
-<html><head><meta charset="utf-8"><title>Dellivery Rescue Operations</title>
-<style>body{font-family:Arial;margin:24px;background:#f5f7fb;color:#172033}#cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px} .card{background:white;border-radius:8px;padding:14px;box-shadow:0 2px 8px #ddd}table{width:100%;border-collapse:collapse;background:white}th,td{padding:8px;border-bottom:1px solid #ddd;text-align:left}button{padding:6px 10px}</style></head>
-<body><h1>Dellivery Rescue Operations</h1><div id="cards"></div><h2>NDR Events</h2><input id="awb" placeholder="Search AWB"><button onclick="loadNdr()">Search</button><table><thead><tr><th>AWB</th><th>Brand</th><th>Reason</th><th>Payment</th><th>Phone</th></tr></thead><tbody id="ndr"></tbody></table><h2>Conversations</h2><table><thead><tr><th>ID</th><th>Status</th><th>Intent</th><th>Outcome</th><th>Takeover</th></tr></thead><tbody id="conversations"></tbody></table>
-<script>
-async function refresh(){let o=await (await fetch('/api/overview')).json();document.getElementById('cards').innerHTML=Object.entries(o).filter(([k])=>k!=='estimated_savings_note').map(([k,v])=>'<div class="card"><b>'+k.replaceAll('_',' ')+'</b><br>'+v+'</div>').join('')+'<div class="card">'+o.estimated_savings_note+'</div>';await loadNdr();let c=await (await fetch('/api/conversations')).json();document.getElementById('conversations').innerHTML=c.conversations.map(x=>'<tr><td>'+x.conversation_id+'</td><td>'+x.status+'</td><td>'+ (x.detected_intent||'-')+'</td><td>'+ (x.outcome||'-')+'</td><td>'+ (x.human_takeover?'Yes':'No')+'</td></tr>').join('')}
-async function loadNdr(){let awb=document.getElementById('awb').value;let n=await (await fetch('/api/ndr'+(awb?'?awb='+encodeURIComponent(awb):''))).json();document.getElementById('ndr').innerHTML=n.events.map(x=>'<tr><td>'+x.awb+'</td><td>'+ (x.brand||'-')+'</td><td>'+ (x.reason_code||'-')+'</td><td>'+ (x.payment_mode||'-')+'</td><td>'+ (x.customer_phone_masked||'-')+'</td></tr>').join('')}refresh();
-</script></body></html>"""
+    return FileResponse(STATIC_DIR / "dashboard.html")
