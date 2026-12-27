@@ -171,6 +171,7 @@ class TMSClient:
     # --------------------------------------------------
 
     async def get_ndr_by_awb(self, awb: str):
+        awb = self.validate_awb(awb)
 
         response = await self.request(
             "GET",
@@ -181,7 +182,7 @@ class TMSClient:
             }
         )
 
-        events = response.get("data", [])
+        events = response.get("data") if isinstance(response, dict) else None
 
         if not isinstance(events, list):
             raise ValueError("Unexpected NDR response format")
@@ -306,6 +307,7 @@ class TMSClient:
     # --------------------------------------------------
 
     async def get_shipment(self, awb):
+        awb = self.validate_awb(awb)
 
         return await self.request(
             "GET",

@@ -131,10 +131,6 @@ class Conversation(Base):
         order_by="Message.created_at"
     )
 
-conversations = relationship(
-    "Conversation",
-    back_populates="ndr"
-)
 class ActionAudit(Base):
 
     __tablename__ = "action_audit"
@@ -193,3 +189,24 @@ class Message(Base):
         "Conversation",
         back_populates="messages"
     )
+
+
+class AuthSession(Base):
+
+    __tablename__ = "auth_sessions"
+
+    session_hash = Column(String(64), primary_key=True)
+    username = Column(String(150), nullable=False)
+    created_at = Column(DateTime, nullable=False)
+    expires_at = Column(DateTime, nullable=False, index=True)
+    revoked_at = Column(DateTime, nullable=True)
+
+
+class LoginAttempt(Base):
+
+    __tablename__ = "login_attempts"
+
+    attempt_hash = Column(String(64), primary_key=True)
+    failures = Column(Integer, nullable=False, default=0)
+    window_started_at = Column(DateTime, nullable=False, index=True)
+    locked_until = Column(DateTime, nullable=True)

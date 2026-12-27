@@ -1,14 +1,18 @@
 
+import os
+
 from sqlalchemy import create_engine, inspect, text # type: ignore
 from sqlalchemy.orm import declarative_base, sessionmaker # type: ignore
 
-# SQLite database file
-DATABASE_URL = "sqlite:///./ndr_rescue.db"
+DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./ndr_rescue.db")
 
-# Create database engine
 engine = create_engine(
     DATABASE_URL,
-    connect_args={"check_same_thread": False}
+    connect_args=(
+        {"check_same_thread": False}
+        if DATABASE_URL.startswith("sqlite")
+        else {}
+    )
 )
 
 # Create database sessions

@@ -10,6 +10,76 @@ from app.services.agent_response_service import generate_agent_response
 from app.integrations.tms_client import TMSClient
 
 
+def _is_affirmative(message):
+    return bool(re.search(
+        r"(?<!\w)(yes|yeah|yep|confirm|go ahead|okay|ok|haanji|haan|ha|हाँ|हां|ஆம்|ஆமாம்|சரி)(?!\w)",
+        message.lower(),
+    ))
+
+
+def _pincode_is_serviceable(response):
+    if not isinstance(response, dict):
+        return False
+    serviceable = response.get("serviceable")
+    if serviceable is None:
+        serviceable = response.get("is_serviceable")
+    return serviceable is True
+
+
+def _resolve_followup_intent(context, text, intent):
+    lowered = text.lower().strip()
+    affirmative = _is_affirmative(lowered)
+    negative = bool(re.search(r"(?<!\w)(no|nope|nah|nahi|नहीं|வேண்டாம்)(?!\w)", lowered))
+
+    for pending_key, pending_intent in (
+        ("pending_prepaid", "CONVERT_TO_PREPAID"),
+        ("pending_rto", "REFUSAL"),
+    ):
+        if context.get(pending_key):
+            if affirmative:
+                context.pop(pending_key, None)
+                return pending_intent
+            if negative:
+                context.pop(pending_key, None)
+                return "UNKNOWN"
+
+    if context.get("pending_reschedule") and re.search(
+        r"\b20\d{2}-\d{2}-\d{2}\b|\b(today|tomorrow|morning|afternoon|evening)\b|kal|aaj|आज|कल|காலை|மாலை|இன்று|நாளை",
+        lowered,
+    ):
+        return "RESCHEDULE_DELIVERY"
+
+    if context.get("pending_address") and (
+        re.search(r"\b[1-9][0-9]{5}\b", text)
+        or len(text.strip()) > 8
+    ):
+        return "UPDATE_ADDRESS"
+
+    return intent
+
+
+def _shipment_status_summary(shipment):
+    parts = []
+    status = shipment.get("status") if isinstance(shipment, dict) else None
+    if isinstance(status, str) and status.strip():
+        parts.append(f"Latest shipment status: {status.replace('_', ' ')}.")
+
+    timeline = shipment.get("timeline") if isinstance(shipment, dict) else None
+    if isinstance(timeline, list):
+        for entry in reversed(timeline):
+            if not isinstance(entry, dict):
+                continue
+            event = entry.get("event")
+            timestamp = entry.get("at")
+            if isinstance(event, str) and event.strip():
+                safe_event = event.replace("_", " ").strip()
+                suffix = f" ({timestamp})" if isinstance(timestamp, str) and timestamp else ""
+                parts.append(f"Latest update: {safe_event}{suffix}.")
+                break
+
+    return " ".join(parts) if parts else None
+
+
 def start_eval_conversation(ndr_event):
     db = SessionLocal()
 
@@ -124,10 +194,11 @@ async def save_eval_customer_message(conversation_id, text, tms_api_key=None):
         db.add(customer_message)
         db.flush()
 
-        intent_result = classify_intent(text)
-        intent = intent_result["intent"]
-        conversation.detected_intent = intent
         context = dict(conversation.context or {})
+        intent_result = classify_intent(text)
+        intent = _resolve_followup_intent(context, text, intent_result["intent"])
+        intent_result["intent"] = intent
+        conversation.detected_intent = intent
 
         lowered = text.lower()
         ndr = db.get(NDR, conversation.ndr_id)
@@ -135,7 +206,6 @@ async def save_eval_customer_message(conversation_id, text, tms_api_key=None):
             raise ValueError("NDR not found")
 
         agent_reply = generate_agent_response(intent=intent, language=conversation.language)
-        tms = None
 
         if intent == "STOP":
             tms = TMSClient(api_key=tms_api_key)
@@ -146,7 +216,7 @@ async def save_eval_customer_message(conversation_id, text, tms_api_key=None):
                 ActionAudit.result_status == "success"
             ).first()
             if not existing:
-                result = await tms.opt_out(ndr.awb, idempotency_key=key)
+                await tms.opt_out(ndr.awb, idempotency_key=key)
                 db.add(ActionAudit(
                     conversation_id=conversation_id,
                     awb=ndr.awb,
@@ -170,7 +240,11 @@ async def save_eval_customer_message(conversation_id, text, tms_api_key=None):
             tms = TMSClient(api_key=tms_api_key)
             try:
                 shipment = await tms.get_shipment(ndr.awb)
-                agent_reply = "I found the latest shipment update. " + str(shipment)
+                status_summary = _shipment_status_summary(shipment)
+                if status_summary:
+                    agent_reply = status_summary
+                else:
+                    agent_reply = "I could not read a shipment status from the delivery system yet."
             except Exception:
                 agent_reply = "I could not retrieve the shipment status right now. Please try again shortly."
 
@@ -178,20 +252,32 @@ async def save_eval_customer_message(conversation_id, text, tms_api_key=None):
             date_match = re.search(r"\b20\d{2}-\d{2}-\d{2}\b", text)
             if date_match:
                 context["delivery_date"] = date_match.group(0)
-            elif re.search(r"\btomorrow\b|kal|த tomorrow", lowered):
+            elif re.search(r"\btomorrow\b|\bkal\b|த tomorrow|\bकल\b|நாளை", lowered):
                 today = (datetime.now(timezone.utc) + timedelta(hours=5, minutes=30)).date()
                 context["delivery_date"] = (today + timedelta(days=1)).isoformat()
-            elif re.search(r"\btoday\b|aaj|இன்று", lowered):
+            elif re.search(r"\btoday\b|\baaj\b|இன்று|\bआज\b", lowered):
                 today = (datetime.now(timezone.utc) + timedelta(hours=5, minutes=30)).date()
                 context["delivery_date"] = today.isoformat()
 
-            slot_match = re.search(r"\b(morning|afternoon|evening|s morning|s afternoon|s evening)\b", lowered)
+            slot_match = re.search(
+                r"\b(morning|afternoon|evening)\b|सुबह|दोपहर|शाम|காலை|மதியம்|மாலை",
+                lowered,
+            )
             if slot_match:
-                context["slot"] = slot_match.group(1).replace("s ", "")
+                slot = slot_match.group(1)
+                if not slot:
+                    slot = (
+                        "morning" if any(token in lowered for token in ("सुबह", "காலை"))
+                        else "afternoon" if any(token in lowered for token in ("दोपहर", "மதியம்"))
+                        else "evening"
+                    )
+                context["slot"] = slot
 
             if not context.get("delivery_date"):
+                context["pending_reschedule"] = True
                 agent_reply = "Please share the delivery date in YYYY-MM-DD format."
             elif not context.get("slot"):
+                context["pending_reschedule"] = True
                 agent_reply = "Please choose a time slot: morning, afternoon, or evening."
             else:
                 tms = TMSClient(api_key=tms_api_key)
@@ -222,6 +308,7 @@ async def save_eval_customer_message(conversation_id, text, tms_api_key=None):
                             result_status="success"
                         ))
                         conversation.outcome = "rescheduled"
+                        context.pop("pending_reschedule", None)
                         agent_reply = f"Your delivery was rescheduled to {context['delivery_date']} in the {context['slot']} slot."
                     except Exception:
                         agent_reply = "I could not confirm the reschedule with the delivery system. Please try again later."
@@ -238,22 +325,25 @@ async def save_eval_customer_message(conversation_id, text, tms_api_key=None):
                 context.setdefault("line1", text.strip())
 
             if not context.get("line1"):
+                context["pending_address"] = True
                 agent_reply = "Please share your corrected address."
             elif not context.get("pincode"):
+                context["pending_address"] = True
                 agent_reply = "Please share the 6-digit pincode for your corrected address."
             else:
                 tms = TMSClient(api_key=tms_api_key)
                 try:
                     serviceability = await tms.check_pincode(context["pincode"])
-                    is_serviceable = not (
-                        isinstance(serviceability, dict)
-                        and (
+                    serviceable = _pincode_is_serviceable(serviceability)
+                    if not serviceable:
+                        context["pending_address"] = True
+                        if isinstance(serviceability, dict) and (
                             serviceability.get("serviceable") is False
                             or serviceability.get("is_serviceable") is False
-                        )
-                    )
-                    if not is_serviceable:
-                        agent_reply = "This pincode is not serviceable. Please provide another delivery pincode."
+                        ):
+                            agent_reply = "This pincode is not serviceable. Please provide another delivery pincode."
+                        else:
+                            agent_reply = "I could not verify pincode serviceability. Please try again later."
                     else:
                         key = hashlib.sha256(
                             f"{conversation_id}:address:{context['line1']}:{context['pincode']}".encode()
@@ -283,12 +373,13 @@ async def save_eval_customer_message(conversation_id, text, tms_api_key=None):
                                 result_status="success"
                             ))
                             conversation.outcome = "address_corrected"
+                            context.pop("pending_address", None)
                             agent_reply = "Your corrected delivery address was updated successfully."
                 except Exception:
                     agent_reply = "I could not verify or update the address with the delivery system. Please try again later."
 
         elif intent == "CONVERT_TO_PREPAID":
-            if re.search(r"\b(yes|confirm|go ahead|haan|ha|haanji|ஆம்)\b", lowered):
+            if _is_affirmative(lowered):
                 tms = TMSClient(api_key=tms_api_key)
                 key = hashlib.sha256(f"{conversation_id}:prepaid".encode()).hexdigest()
                 existing = db.query(ActionAudit).filter(
@@ -318,7 +409,7 @@ async def save_eval_customer_message(conversation_id, text, tms_api_key=None):
                 agent_reply = "Please confirm clearly with 'yes' before I convert this COD order to prepaid."
 
         elif intent == "REFUSAL":
-            if re.search(r"\b(yes|confirm|cancel|nahi chahiye|ஆம்)\b", lowered):
+            if _is_affirmative(lowered):
                 tms = TMSClient(api_key=tms_api_key)
                 key = hashlib.sha256(f"{conversation_id}:rto".encode()).hexdigest()
                 existing = db.query(ActionAudit).filter(

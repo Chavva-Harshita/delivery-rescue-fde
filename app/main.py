@@ -1,12 +1,18 @@
 
-from fastapi import FastAPI, HTTPException # type: ignore
-from fastapi.responses import FileResponse
-from fastapi.staticfiles import StaticFiles
+import logging
+import hmac
+import os
 from datetime import datetime, timezone
+from html import escape
 from pathlib import Path
+from urllib.parse import parse_qs
+
+from fastapi import FastAPI, HTTPException, Request # type: ignore
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
+from fastapi.staticfiles import StaticFiles
 from app.integrations.tms_client import TMSClient
 from app.database import Base, engine, ensure_backward_compatible_schema
-from app.models import NDR, Conversation, Message, ActionAudit
+from app.models import NDR, Conversation, ActionAudit
 from app.database import SessionLocal
 from app.services.ndr_ingestion import save_ndr_events 
 from app.schemas import ConversationCreate, MessageCreate
@@ -22,6 +28,36 @@ from app.services.eval_services import (
     start_eval_conversation,
     save_eval_customer_message
 )
+from app.authentication import (
+    SESSION_COOKIE_NAME,
+    SESSION_TTL,
+    clear_login_failures,
+    create_session,
+    csrf_token,
+    evaluation_auth_is_configured,
+    evaluation_token_is_valid,
+    get_active_session,
+    get_auth_configuration,
+    get_session_id,
+    is_login_blocked,
+    login_attempt_hashes,
+    record_login_failure,
+    revoke_session,
+    same_origin_request,
+    validate_csrf,
+    validate_production_auth_configuration,
+    verify_password,
+)
+
+logger = logging.getLogger(__name__)
+
+
+def _safe_ndr_summary(event):
+    allowed_fields = ("ndr_id", "reason_code", "attempt_no", "payment_mode")
+    if not isinstance(event, dict):
+        return {}
+    return {field: event[field] for field in allowed_fields if field in event}
+
 
 app = FastAPI(
     title="Dellivery Rescue AI",
@@ -30,8 +66,248 @@ app = FastAPI(
 )
 STATIC_DIR = Path(__file__).parent / "static"
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+validate_production_auth_configuration()
 ensure_backward_compatible_schema()
 Base.metadata.create_all(bind=engine)
+
+
+@app.middleware("http")
+async def protect_application(request: Request, call_next):
+    path = request.url.path
+    if (
+        path in {"/health", "/login", "/auth/login"}
+        or (path.startswith("/static/") and path != "/static/dashboard.html")
+    ):
+        return await call_next(request)
+
+    if path.startswith("/api/eval/"):
+        if not evaluation_auth_is_configured():
+            return JSONResponse(
+                {"detail": "Evaluation API authentication is not configured"},
+                status_code=503,
+                headers={"Cache-Control": "no-store"},
+            )
+        if not evaluation_token_is_valid(request.headers.get("authorization")):
+            return JSONResponse(
+                {"detail": "Evaluation API authentication required"},
+                status_code=401,
+                headers={
+                    "WWW-Authenticate": "Bearer",
+                    "Cache-Control": "no-store",
+                },
+            )
+        response = await call_next(request)
+        response.headers.setdefault("Cache-Control", "no-store")
+        return response
+
+    configuration = get_auth_configuration()
+    if configuration is None:
+        return JSONResponse(
+            {"detail": "Application authentication is not configured"},
+            status_code=503,
+            headers={"Cache-Control": "no-store"},
+        )
+
+    session_id = get_session_id(request.cookies.get(SESSION_COOKIE_NAME))
+    active_session = get_active_session(session_id) if session_id else None
+    if active_session is None:
+        if path in {"/", "/dashboard", "/static/dashboard.html"}:
+            return RedirectResponse(
+                "/login?next=/dashboard",
+                status_code=303,
+            )
+        return JSONResponse(
+            {"detail": "Authentication required"},
+            status_code=401,
+            headers={"Cache-Control": "no-store"},
+        )
+
+    request.state.operator = active_session["username"]
+    request.state.session_id = session_id
+    request.state.session_hash = active_session["session_hash"]
+
+    if request.method.upper() in {"POST", "PUT", "PATCH", "DELETE"}:
+        if not same_origin_request(request):
+            return JSONResponse(
+                {"detail": "Cross-origin request rejected"},
+                status_code=403,
+                headers={"Cache-Control": "no-store"},
+            )
+        if not path.startswith("/api/eval/") and not validate_csrf(
+            session_id,
+            request.headers.get("x-csrf-token"),
+        ):
+            return JSONResponse(
+                {"detail": "CSRF validation failed"},
+                status_code=403,
+                headers={"Cache-Control": "no-store"},
+            )
+
+    response = await call_next(request)
+    response.headers.setdefault("Cache-Control", "no-store")
+    return response
+
+
+def _safe_login_redirect(next_path: str) -> str:
+    if (
+        not next_path.startswith("/")
+        or next_path.startswith("//")
+        or "\\" in next_path
+        or any(ord(character) < 32 for character in next_path)
+    ):
+        return "/dashboard"
+    return next_path
+
+
+@app.get("/login", response_class=HTMLResponse)
+def login_page(next: str = "/dashboard", error: str = ""):
+    safe_next = escape(_safe_login_redirect(next), quote=True)
+    error_message = escape(error)
+    return f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#142c3a">
+  <title>Sign in — Dellivery</title>
+  <style>
+    * {{ box-sizing: border-box; }}
+    body {{ min-height: 100vh; display: grid; place-items: center; margin: 0; padding: 24px; color: #183344; background: #f6f6f1; font: 15px/1.5 "Segoe UI", sans-serif; }}
+    main {{ width: min(100%, 420px); padding: 36px; border: 1px solid #e2e8e2; border-radius: 18px; background: #fff; box-shadow: 0 18px 50px rgba(24,47,56,.09); }}
+    .brand {{ color: #173744; font-size: 21px; font-weight: 800; letter-spacing: -.7px; }}
+    .brand small {{ display: block; margin-top: 3px; color: #75868c; font-size: 9px; letter-spacing: 1.5px; }}
+    h1 {{ margin: 34px 0 5px; font-size: 25px; letter-spacing: -.6px; }}
+    .intro {{ margin: 0 0 25px; color: #74858a; font-size: 13px; }}
+    label {{ display: block; margin: 16px 0 6px; font-size: 12px; font-weight: 650; }}
+    input {{ width: 100%; height: 44px; padding: 0 12px; border: 1px solid #dce4df; border-radius: 8px; color: #183344; background: #fff; font: inherit; }}
+    input:focus {{ outline: 3px solid rgba(33,139,123,.15); border-color: #218b7b; }}
+    button {{ width: 100%; min-height: 44px; margin-top: 22px; border: 0; border-radius: 8px; color: #fff; background: #1d4b50; font: 650 14px "Segoe UI", sans-serif; cursor: pointer; }}
+    button:hover {{ background: #153c42; }}
+    .error {{ min-height: 20px; margin-top: 12px; color: #a33c35; font-size: 12px; }}
+    .foot {{ margin-top: 22px; color: #879492; font-size: 11px; text-align: center; }}
+  </style>
+</head>
+<body><main>
+  <div class="brand">dellivery<small>RESCUE OPERATIONS</small></div>
+  <h1>Welcome back</h1>
+  <p class="intro">Sign in to your delivery operations workspace.</p>
+  <form method="post" action="/auth/login">
+    <input type="hidden" name="next" value="{safe_next}">
+    <label for="username">Username</label>
+    <input id="username" name="username" autocomplete="username" required maxlength="150">
+    <label for="password">Password</label>
+    <input id="password" name="password" type="password" autocomplete="current-password" required maxlength="1024">
+    <button type="submit">Sign in securely</button>
+    <div class="error" role="alert">{error_message}</div>
+  </form>
+  <div class="foot">Dellivery Rescue Operations · Authorized operators only</div>
+</main></body></html>"""
+
+
+@app.post("/auth/login")
+async def login(request: Request):
+    if not same_origin_request(request):
+        return JSONResponse({"detail": "Cross-origin request rejected"}, status_code=403)
+
+    configuration = get_auth_configuration()
+    if configuration is None:
+        return JSONResponse(
+            {"detail": "Application authentication is not configured"},
+            status_code=503,
+        )
+
+    try:
+        content_length = int(request.headers.get("content-length", "0") or "0")
+    except ValueError:
+        return JSONResponse({"detail": "Invalid login request"}, status_code=400)
+    if content_length < 0:
+        return JSONResponse({"detail": "Invalid login request"}, status_code=400)
+    if content_length > 4096:
+        return JSONResponse({"detail": "Login request is too large"}, status_code=413)
+    if "application/x-www-form-urlencoded" not in request.headers.get("content-type", ""):
+        return JSONResponse({"detail": "Form-encoded login required"}, status_code=415)
+
+    body = bytearray()
+    async for chunk in request.stream():
+        body.extend(chunk)
+        if len(body) > 4096:
+            return JSONResponse({"detail": "Login request is too large"}, status_code=413)
+    try:
+        form = parse_qs(
+            body.decode("utf-8", errors="strict"),
+            keep_blank_values=True,
+            max_num_fields=10,
+        )
+    except (UnicodeDecodeError, ValueError):
+        return JSONResponse({"detail": "Invalid login request"}, status_code=400)
+    username = form.get("username", [""])[0]
+    password = form.get("password", [""])[0]
+    next_path = _safe_login_redirect(form.get("next", ["/dashboard"])[0])
+    client_ip = request.client.host if request.client else "unknown"
+    attempt_hashes = login_attempt_hashes(configuration, client_ip)
+
+    if is_login_blocked(attempt_hashes):
+        return HTMLResponse(
+            login_page(next_path, "Too many sign-in attempts. Try again in 15 minutes."),
+            status_code=429,
+            headers={"Retry-After": "900", "Cache-Control": "no-store"},
+        )
+
+    username_valid = hmac.compare_digest(
+        username.encode("utf-8"),
+        configuration.username.encode("utf-8"),
+    )
+    password_valid = verify_password(password, configuration.password_hash)
+    if not username_valid or not password_valid:
+        blocked = record_login_failure(attempt_hashes)
+        if blocked:
+            return HTMLResponse(
+                login_page(next_path, "Too many sign-in attempts. Try again in 15 minutes."),
+                status_code=429,
+                headers={"Retry-After": "900", "Cache-Control": "no-store"},
+            )
+        return HTMLResponse(
+            login_page(next_path, "Invalid username or password."),
+            status_code=401,
+            headers={"Cache-Control": "no-store"},
+        )
+
+    clear_login_failures(attempt_hashes)
+    cookie_value, _session_id, expires_at = create_session(configuration.username)
+    response = RedirectResponse(next_path, status_code=303)
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=cookie_value,
+        max_age=int(SESSION_TTL.total_seconds()),
+        expires=expires_at.replace(tzinfo=timezone.utc),
+        httponly=True,
+        secure=os.getenv("APP_ENV", "development").lower() != "development",
+        samesite="lax",
+        path="/",
+    )
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.get("/auth/session")
+def current_session(request: Request):
+    return {"csrf_token": csrf_token(request.state.session_id)}
+
+
+@app.post("/auth/logout", status_code=204)
+def logout(request: Request):
+    revoke_session(request.state.session_hash)
+    response = Response(status_code=204)
+    response.delete_cookie(
+        key=SESSION_COOKIE_NAME,
+        path="/",
+        httponly=True,
+        secure=os.getenv("APP_ENV", "development").lower() != "development",
+        samesite="lax",
+    )
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
 
 @app.get("/")
 def home():
@@ -50,16 +326,22 @@ async def test_tms():
     try:
         tms = TMSClient()
         data = await tms.get_ndr_events(page=1, per_page=5)
+        if isinstance(data, dict) and isinstance(data.get("data"), list):
+            data = {
+                **data,
+                "data": [_safe_ndr_summary(event) for event in data["data"]],
+            }
 
         return {
             "message": "TMS connection successful!",
             "data": data
         }
 
-    except Exception as e:
+    except Exception as exc:
+        logger.error("TMS connectivity check failed (%s)", type(exc).__name__)
         raise HTTPException(
             status_code=502,
-            detail=str(e)
+            detail="TMS connectivity check failed"
         )
     
 @app.get("/test-ingestion")
@@ -72,11 +354,12 @@ async def test_ingestion():
         return {
             "message": "NDR ingestion successful!",
             "total_fetched": len(events),
-            "sample_ndr": events[0] if events else None
+            "sample_ndr": _safe_ndr_summary(events[0]) if events else None
         }
 
-    except Exception as e:
-        raise HTTPException(status_code=502, detail=str(e))
+    except Exception as exc:
+        logger.error("TMS ingestion preview failed (%s)", type(exc).__name__)
+        raise HTTPException(status_code=502, detail="TMS ingestion preview failed")
 
 
 @app.post("/ingest-ndr")
@@ -99,10 +382,11 @@ async def ingest_ndr():
             **result
         }
 
-    except Exception as e:
+    except Exception as exc:
+        logger.error("NDR ingestion failed (%s)", type(exc).__name__)
         raise HTTPException(
-            status_code=500,
-            detail=str(e)
+            status_code=502,
+            detail="NDR ingestion failed"
         )
 
     
@@ -170,10 +454,11 @@ async def eval_start_conversation(
     except HTTPException:
         raise
 
-    except Exception as e:
+    except Exception as exc:
+        logger.error("Evaluation conversation startup failed (%s)", type(exc).__name__)
         raise HTTPException(
             status_code=502,
-            detail=str(e)
+            detail="Unable to start evaluation conversation"
         )
 
 

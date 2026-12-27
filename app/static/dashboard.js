@@ -7,6 +7,7 @@ const state = {
   page: 1,
   pageSize: 10,
   toastTimer: null,
+  csrfToken: null,
 };
 
 const iconPaths = {
@@ -41,10 +42,17 @@ function displayValue(value, formatter = numberFormat.format) {
 }
 
 async function api(path, options = {}) {
-  const response = await fetch(path, {
-    headers: { "Content-Type": "application/json" },
-    ...options,
-  });
+  const method = (options.method || "GET").toUpperCase();
+  const headers = { "Content-Type": "application/json", ...(options.headers || {}) };
+  if (["POST", "PUT", "PATCH", "DELETE"].includes(method) && state.csrfToken) {
+    headers["X-CSRF-Token"] = state.csrfToken;
+  }
+  const response = await fetch(path, { ...options, method, headers, credentials: "same-origin" });
+  if (response.status === 401) {
+    const next = `${location.pathname}${location.search}${location.hash}`;
+    location.replace(`/login?next=${encodeURIComponent(next)}`);
+    throw new Error("Your session has expired. Sign in again.");
+  }
   if (!response.ok) {
     let detail = `Request failed (${response.status})`;
     try {
@@ -55,6 +63,7 @@ async function api(path, options = {}) {
     }
     throw new Error(detail);
   }
+  if (response.status === 204) return null;
   return response.json();
 }
 
@@ -540,6 +549,14 @@ document.getElementById("refreshButton").addEventListener("click", async () => {
     return;
   }
 });
+document.getElementById("logoutButton").addEventListener("click", async () => {
+  try {
+    await api("/auth/logout", { method: "POST" });
+    location.replace("/login");
+  } catch (error) {
+    showToast(`Could not log out: ${error.message}`, true);
+  }
+});
 document.getElementById("menuButton").addEventListener("click", () => document.getElementById("sidebar").classList.toggle("open"));
 document.querySelectorAll("[data-nav]").forEach((link) => link.addEventListener("click", () => {
   document.querySelectorAll("[data-nav]").forEach((item) => item.classList.toggle("active", item === link));
@@ -553,4 +570,21 @@ window.addEventListener("hashchange", () => {
 });
 
 setGreeting();
-loadData().catch(() => {});
+async function initializeDashboard() {
+  const response = await fetch("/auth/session", { credentials: "same-origin" });
+  if (response.status === 401) {
+    const next = `${location.pathname}${location.search}${location.hash}`;
+    location.replace(`/login?next=${encodeURIComponent(next)}`);
+    return;
+  }
+  if (!response.ok) {
+    throw new Error(`Authentication check failed (${response.status})`);
+  }
+  const session = await response.json();
+  state.csrfToken = session.csrf_token;
+  await loadData();
+}
+
+initializeDashboard().catch((error) => {
+  setError(`Dashboard could not be initialized: ${error.message}. Refresh or sign in again.`);
+});
