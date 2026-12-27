@@ -43,14 +43,14 @@ TMS API
 | --- | --- |
 | Backend | Python 3.13, FastAPI |
 | Validation | Pydantic |
-| Persistence | SQLAlchemy with SQLite by default |
+| Persistence | SQLAlchemy; SQLite for local/single-instance use, PostgreSQL required on Vercel |
 | Frontend | Local HTML, CSS, JavaScript, and SVG assets |
 | Integration | Configurable TMS REST API |
 | Authentication | Scrypt password hashes, HMAC-signed cookies, database session records |
 | Tests | Pytest |
 | Container | Docker |
 
-The schema bootstrap is SQLite-oriented. SQLite is suitable only for a small, single-instance deployment using persistent storage. Switching to PostgreSQL requires a reviewed migration and integration validation.
+SQLite is the default for local development and is suitable only for a small, single-instance deployment with persistent storage. Vercel deployments require an external persistent PostgreSQL database; the application rejects SQLite there because serverless filesystem storage is not durable or shared across instances.
 
 ## Getting started
 
@@ -153,7 +153,7 @@ Run the complete suite from `backend`:
 python -m pytest -q
 ```
 
-The latest recorded local run passed **42 tests**. The suite includes authentication, CSRF, session expiry/tampering, logout, login throttling, evaluation-token separation, route protection, and conversation operator controls. Tests use an isolated temporary database and do not perform real TMS shipment writes. Test success does not by itself establish production readiness.
+The suite includes authentication, CSRF, session expiry/tampering, logout, login throttling, evaluation-token separation, route protection, and conversation operator controls. Tests use an isolated temporary database and do not perform real TMS shipment writes. Test success does not by itself establish production readiness.
 
 ## Docker deployment
 
@@ -179,6 +179,30 @@ The container defaults to `sqlite:////data/ndr_rescue.db`; mount `/data` on pers
 
 Check <http://localhost:8000/health>. The image has a container health check. A successful health check is not a security or end-to-end readiness verification.
 
+## Vercel deployment
+
+Vercel serverless instances cannot safely host the SQLite database or persistent authentication state. Provision a managed PostgreSQL database first; configure its connection string as `DATABASE_URL` in the Vercel project's runtime environment variables. The database must allow connections from the deployed function and the account must be permitted to create/update the application's schema during the one-time initialization.
+
+Set the Vercel project Root Directory to `backend`. Configure these variables without committing them:
+
+- `APP_ENV=production`
+- `DATABASE_URL` — managed PostgreSQL connection URL; SQLite URLs are rejected on Vercel.
+- `ADMIN_USERNAME`
+- `ADMIN_PASSWORD_HASH` — generate a scrypt hash locally with `python -m app.auth_tools` from `backend`; enter the password only at the hidden prompt.
+- `SESSION_SECRET` — at least 32 random bytes; changing it invalidates existing sessions.
+- `EVALUATION_API_TOKEN` — required only when using evaluation endpoints.
+- `TMS_BASE_URL` and `TMS_API_KEY` — required for TMS integration; use authorized credentials.
+
+After configuring `DATABASE_URL`, initialize the schema once from a trusted environment with network access to that database and the same application version:
+
+```powershell
+python -m app.init_db
+```
+
+Do not run this against a database containing production data until its contents have been backed up and the schema change reviewed. `app.init_db` does not migrate SQLite records into PostgreSQL; transferring existing records requires a separately reviewed backup, mapping, and cutover procedure. The Vercel runtime intentionally skips automatic schema creation. Each function invocation connects to the shared PostgreSQL database, so sessions and login throttling persist across instances; PostgreSQL connectivity, backups, capacity, and recovery still need operational verification.
+
+The deployment has not been verified until a real Vercel login, `/auth/session`, protected dashboard data request, and logout have all succeeded. For a login error, use its `X-Request-ID` to find the corresponding protected runtime traceback in Vercel logs; the response deliberately does not include internal exception details.
+
 ## TMS and production limitations
 
 The TMS client is configured through `TMS_BASE_URL` and `TMS_API_KEY`. It retrieves NDR pages and implements request timeouts, retry handling for safe/idempotent requests, and idempotency keys for writes. Validate the integration against the actual authorized sandbox contract before relying on any shipment operation. Do not test writes against customer shipments.
@@ -193,7 +217,7 @@ Before public deployment, additionally validate:
 - Actual TMS behavior using authorized sandbox-created shipments.
 - Any messaging-provider integration; a production WhatsApp Business deployment is not included.
 
-Changing `SESSION_SECRET` invalidates active sessions. Keep the evaluation bearer token in the external evaluation client's secret store. PostgreSQL, multi-tenant operation, multiple operator accounts, role-based access, MFA, and a production deployment remain future work.
+Changing `SESSION_SECRET` invalidates active sessions. Keep the evaluation bearer token in the external evaluation client's secret store. Multi-tenant operation, multiple operator accounts, role-based access, MFA, and verified production operations remain future work.
 
 ## Project information
 

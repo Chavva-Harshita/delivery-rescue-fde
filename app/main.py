@@ -2,6 +2,7 @@
 import logging
 import hmac
 import os
+import uuid
 from datetime import datetime, timezone
 from html import escape
 from pathlib import Path
@@ -11,7 +12,7 @@ from fastapi import FastAPI, HTTPException, Request # type: ignore
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from app.integrations.tms_client import TMSClient
-from app.database import Base, engine, ensure_backward_compatible_schema
+from app.database import IS_VERCEL, initialize_database
 from app.models import NDR, Conversation, ActionAudit
 from app.database import SessionLocal
 from app.services.ndr_ingestion import save_ndr_events 
@@ -67,8 +68,8 @@ app = FastAPI(
 STATIC_DIR = Path(__file__).parent / "static"
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 validate_production_auth_configuration()
-ensure_backward_compatible_schema()
-Base.metadata.create_all(bind=engine)
+if not IS_VERCEL:
+    initialize_database()
 
 
 @app.middleware("http")
@@ -81,6 +82,7 @@ async def protect_application(request: Request, call_next):
         return await call_next(request)
 
     if path.startswith("/api/eval/"):
+        request.state.operation = "evaluation_authentication"
         if not evaluation_auth_is_configured():
             return JSONResponse(
                 {"detail": "Evaluation API authentication is not configured"},
@@ -108,6 +110,7 @@ async def protect_application(request: Request, call_next):
             headers={"Cache-Control": "no-store"},
         )
 
+    request.state.operation = "session_validation"
     session_id = get_session_id(request.cookies.get(SESSION_COOKIE_NAME))
     active_session = get_active_session(session_id) if session_id else None
     if active_session is None:
@@ -127,6 +130,7 @@ async def protect_application(request: Request, call_next):
     request.state.session_hash = active_session["session_hash"]
 
     if request.method.upper() in {"POST", "PUT", "PATCH", "DELETE"}:
+        request.state.operation = "csrf_validation"
         if not same_origin_request(request):
             return JSONResponse(
                 {"detail": "Cross-origin request rejected"},
@@ -145,6 +149,30 @@ async def protect_application(request: Request, call_next):
 
     response = await call_next(request)
     response.headers.setdefault("Cache-Control", "no-store")
+    return response
+
+
+@app.middleware("http")
+async def correlate_request_failures(request: Request, call_next):
+    request_id = uuid.uuid4().hex
+    request.state.request_id = request_id
+    request.state.operation = "request_dispatch"
+    try:
+        response = await call_next(request)
+    except Exception as exc:
+        operation = getattr(request.state, "operation", "request_dispatch")
+        logger.exception(
+            "Request failed operation=%s exception_type=%s request_id=%s",
+            operation,
+            type(exc).__name__,
+            request_id,
+        )
+        response = JSONResponse(
+            {"detail": "Internal server error", "request_id": request_id},
+            status_code=500,
+            headers={"Cache-Control": "no-store"},
+        )
+    response.headers["X-Request-ID"] = request_id
     return response
 
 
@@ -206,6 +234,7 @@ def login_page(next: str = "/dashboard", error: str = ""):
 
 @app.post("/auth/login")
 async def login(request: Request):
+    request.state.operation = "login_request_validation"
     if not same_origin_request(request):
         return JSONResponse({"detail": "Cross-origin request rejected"}, status_code=403)
 
@@ -243,9 +272,22 @@ async def login(request: Request):
     username = form.get("username", [""])[0]
     password = form.get("password", [""])[0]
     next_path = _safe_login_redirect(form.get("next", ["/dashboard"])[0])
+    if not username or len(username) > 150:
+        return HTMLResponse(
+            login_page(next_path, "Username is required."),
+            status_code=400,
+            headers={"Cache-Control": "no-store"},
+        )
+    if not password or len(password) > 1024:
+        return HTMLResponse(
+            login_page(next_path, "Password is required."),
+            status_code=400,
+            headers={"Cache-Control": "no-store"},
+        )
     client_ip = request.client.host if request.client else "unknown"
     attempt_hashes = login_attempt_hashes(configuration, client_ip)
 
+    request.state.operation = "login_throttle_check"
     if is_login_blocked(attempt_hashes):
         return HTMLResponse(
             login_page(next_path, "Too many sign-in attempts. Try again in 15 minutes."),
@@ -253,12 +295,14 @@ async def login(request: Request):
             headers={"Retry-After": "900", "Cache-Control": "no-store"},
         )
 
+    request.state.operation = "password_verification"
     username_valid = hmac.compare_digest(
         username.encode("utf-8"),
         configuration.username.encode("utf-8"),
     )
     password_valid = verify_password(password, configuration.password_hash)
     if not username_valid or not password_valid:
+        request.state.operation = "login_failure_record"
         blocked = record_login_failure(attempt_hashes)
         if blocked:
             return HTMLResponse(
@@ -272,8 +316,11 @@ async def login(request: Request):
             headers={"Cache-Control": "no-store"},
         )
 
+    request.state.operation = "login_failure_clear"
     clear_login_failures(attempt_hashes)
+    request.state.operation = "session_persist_and_sign"
     cookie_value, _session_id, expires_at = create_session(configuration.username)
+    request.state.operation = "session_cookie_issue"
     response = RedirectResponse(next_path, status_code=303)
     response.set_cookie(
         key=SESSION_COOKIE_NAME,

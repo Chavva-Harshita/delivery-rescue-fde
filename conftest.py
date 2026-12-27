@@ -22,6 +22,7 @@ TEST_DIGEST = hashlib.scrypt(
 encode_hash = lambda value: __import__("base64").urlsafe_b64encode(value).rstrip(b"=").decode("ascii")
 
 os.environ["DATABASE_URL"] = f"sqlite:///{TEST_DATABASE.as_posix()}"
+os.environ.pop("VERCEL", None)
 os.environ["ADMIN_USERNAME"] = "test-operator"
 os.environ["ADMIN_PASSWORD_HASH"] = "$".join((
     "scrypt",

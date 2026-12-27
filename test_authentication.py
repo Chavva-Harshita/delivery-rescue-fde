@@ -1,19 +1,25 @@
 import os
 import hashlib
+import logging
+import subprocess
+import sys
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import app.main as main
+import app.authentication as authentication
+import pytest
 from app.authentication import SESSION_COOKIE_NAME, get_session_id
-from app.database import SessionLocal
+from app.database import SessionLocal, resolve_database_url
 from app.models import AuthSession, Conversation, NDR
-from conftest import TEST_PASSWORD
+from conftest import TEST_DATABASE, TEST_PASSWORD
 
 
 def login(client, password=TEST_PASSWORD, username=None):
     return client.post(
         "/auth/login",
         data={
-            "username": username or os.environ["ADMIN_USERNAME"],
+            "username": os.environ["ADMIN_USERNAME"] if username is None else username,
             "password": password,
             "next": "/dashboard",
         },
@@ -52,6 +58,49 @@ def test_sensitive_routes_fail_closed_without_admin_configuration(client, monkey
     response = client.get("/api/overview")
 
     assert response.status_code == 503
+
+
+def test_production_auth_configuration_fails_closed(monkeypatch):
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.delenv("ADMIN_USERNAME", raising=False)
+    monkeypatch.delenv("ADMIN_PASSWORD_HASH", raising=False)
+    monkeypatch.delenv("SESSION_SECRET", raising=False)
+
+    with pytest.raises(RuntimeError, match="authentication configuration is incomplete"):
+        authentication.validate_production_auth_configuration()
+
+
+def test_vercel_requires_a_persistent_postgresql_url(monkeypatch):
+    monkeypatch.setenv("VERCEL", "1")
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+
+    with pytest.raises(RuntimeError, match="persistent PostgreSQL"):
+        resolve_database_url()
+
+    monkeypatch.setenv("DATABASE_URL", "sqlite:///./ndr_rescue.db")
+    with pytest.raises(RuntimeError, match="cannot use SQLite"):
+        resolve_database_url()
+
+
+def test_vercel_normalizes_postgres_provider_url(monkeypatch):
+    monkeypatch.setenv("VERCEL", "1")
+    monkeypatch.setenv("DATABASE_URL", "postgres://example:secret@db.example/app")
+
+    assert resolve_database_url().startswith("postgresql://")
+
+
+@pytest.mark.parametrize(
+    ("username", "password", "expected_error"),
+    [
+        ("", TEST_PASSWORD, "Username is required."),
+        ("test-operator", "", "Password is required."),
+    ],
+)
+def test_missing_login_fields_are_rejected(client, username, password, expected_error):
+    response = login(client, password=password, username=username)
+
+    assert response.status_code == 400
+    assert expected_error in response.text
 
 
 def test_successful_login_uses_httponly_expiring_session_cookie(client, monkeypatch):
@@ -94,6 +143,28 @@ def test_expired_server_side_session_is_rejected(authenticated_client):
     assert authenticated_client.get("/api/overview").status_code == 401
 
 
+def test_session_is_valid_from_a_separate_process(authenticated_client):
+    cookie = authenticated_client.cookies.get(SESSION_COOKIE_NAME)
+    environment = os.environ.copy()
+    environment["DELLIVERY_TEST_SESSION_COOKIE"] = cookie
+    script = (
+        "import os; "
+        "from app.authentication import get_active_session, get_session_id; "
+        "sid = get_session_id(os.environ['DELLIVERY_TEST_SESSION_COOKIE']); "
+        "print('active' if sid and get_active_session(sid) else 'inactive')"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=Path(__file__).resolve().parent,
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+    assert result.stdout.strip() == "active"
+
+
 def test_tampered_signed_cookie_is_rejected(authenticated_client):
     cookie = authenticated_client.cookies.get(SESSION_COOKIE_NAME)
     authenticated_client.cookies.set(SESSION_COOKIE_NAME, f"{cookie}tampered")
@@ -125,6 +196,37 @@ def test_state_changing_request_rejects_another_origin(authenticated_client):
 
     assert response.status_code == 403
     assert response.json()["detail"] == "Cross-origin request rejected"
+
+
+def test_readonly_sqlite_login_failure_is_logged_and_correlated(
+    client,
+    monkeypatch,
+    caplog,
+):
+    from sqlalchemy import create_engine, event
+    from sqlalchemy.orm import sessionmaker
+
+    readonly_engine = create_engine(f"sqlite:///{TEST_DATABASE.as_posix()}")
+
+    @event.listens_for(readonly_engine, "connect")
+    def enable_query_only(connection, _record):
+        connection.execute("PRAGMA query_only=ON")
+
+    monkeypatch.setattr(
+        authentication,
+        "SessionLocal",
+        sessionmaker(bind=readonly_engine),
+    )
+    with caplog.at_level(logging.ERROR, logger="app.main"):
+        response = login(client)
+
+    readonly_engine.dispose()
+    assert response.status_code == 500
+    assert response.json()["detail"] == "Internal server error"
+    assert response.headers["x-request-id"] == response.json()["request_id"]
+    assert "operation=login_throttle_check" in caplog.text
+    assert "OperationalError" in caplog.text
+    assert "attempt to write a readonly database" not in response.text
 
 
 def test_login_is_rate_limited_after_repeated_failures(client):
